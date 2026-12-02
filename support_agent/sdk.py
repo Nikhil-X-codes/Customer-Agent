@@ -86,7 +86,9 @@ class AgentSDK:
     def ready(self) -> bool:
         """Check operational source and handoff availability for host health checks."""
         try:
-            return bool(self._source.ready() and self._handoffs.ready())
+            knowledge = getattr(self._agent, "knowledge", None)
+            return bool(self._source.ready() and self._handoffs.ready() and
+                        (knowledge is None or knowledge.ready()))
         except Exception:
             return False
 

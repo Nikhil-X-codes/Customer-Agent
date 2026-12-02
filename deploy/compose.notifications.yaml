@@ -1,0 +1,18 @@
+services:
+  notifications:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    env_file: ../.env
+    environment:
+      HANDOFF_DB_PATH: /app/var/handoffs.db
+    command: ["python", "-m", "support_agent.notifications"]
+    volumes:
+      - agent_state:/app/var
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    depends_on:
+      agent:
+        condition: service_healthy

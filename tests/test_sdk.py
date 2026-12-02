@@ -3,6 +3,7 @@
 import tempfile
 import json
 import unittest
+from unittest.mock import Mock
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -86,6 +87,17 @@ class SDKTests(unittest.TestCase):
         self.sink = HandoffQueue(Path(self.temp.name) / "handoffs.db")
         self.source = Source()
         self.sdk = AgentSDK.for_supply_chain(self.source, self.sink)
+
+    def test_readiness_includes_configured_document_store(self):
+        knowledge = Mock()
+        self.sdk._agent.knowledge = knowledge
+        knowledge.ready.return_value = False
+        self.assertFalse(self.sdk.ready())
+        knowledge.ready.side_effect = OSError("document store offline")
+        self.assertFalse(self.sdk.ready())
+        knowledge.ready.side_effect = None
+        knowledge.ready.return_value = True
+        self.assertTrue(self.sdk.ready())
 
     def test_unauthenticated_request_never_reads_supply_source(self):
         response = self.sdk.ask("Stock for SKU-ABC?")

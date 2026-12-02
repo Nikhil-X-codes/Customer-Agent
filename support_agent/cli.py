@@ -148,17 +148,21 @@ def build_handler(agent: SupportAgent, secret: str, queue: HandoffQueue,
     rate = limiter or RequestLimiter()
 
     class Handler(BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
+        def _route(self) -> None:
             self.request_id = uuid.uuid4().hex
+            self.versioned = self.path.startswith("/v1/")
+            if self.versioned:
+                self.path = self.path[3:]
+
+        def do_POST(self) -> None:
+            self._route()
             if self.path == "/admin/documents":
                 if not self._admin_allowed():
                     return
                 try:
-                    size = int(self.headers.get("Content-Length", "0"))
-                    if size < 1 or size > MAX_UPLOAD_BYTES:
-                        raise KnowledgeError("Document must be 1 byte to 5 MB")
+                    raw = self._read_body(MAX_UPLOAD_BYTES)
                     name = unquote(self.headers.get("X-Document-Name", ""))
-                    document = agent.knowledge.add(name, self.rfile.read(size))
+                    document = agent.knowledge.add(name, raw)
                 except (ValueError, KnowledgeError) as exc:
                     self._json(400, {"error": str(exc)})
                     return
@@ -184,17 +188,14 @@ def build_handler(agent: SupportAgent, secret: str, queue: HandoffQueue,
                 customer_id = identity.verify(token) if token else None
             except Exception:
                 customer_id = None
-            if token and not customer_id:
+            if (token or self.versioned) and not customer_id:
                 self._json(401, {"error": "Invalid or expired session"})
                 return
             if not rate.allow(f"chat:{ip}:{customer_id or 'guest'}", chat_limit):
                 self._json(429, {"error": "Too many requests"})
                 return
             try:
-                size = int(self.headers.get("Content-Length", "0"))
-                if size < 1 or size > 8192:
-                    raise ValueError("Invalid request size")
-                payload = json.loads(self.rfile.read(size))
+                payload = json.loads(self._read_body(8192))
                 if not isinstance(payload, dict) or not isinstance(payload.get("question"), str):
                     raise ValueError("question must be a string")
                 order_id = payload.get("order_id")
@@ -249,7 +250,9 @@ def build_handler(agent: SupportAgent, secret: str, queue: HandoffQueue,
                 return
 
         def do_GET(self) -> None:
-            static_files = {"/": ("index.html", "text/html; charset=utf-8"),
+            self._route()
+            static_files = {"/openapi.json": ("openapi.json", "application/json"),
+                            "/": ("index.html", "text/html; charset=utf-8"),
                             "/app.css": ("app.css", "text/css; charset=utf-8"),
                             "/app.js": ("app.js", "text/javascript; charset=utf-8"),
                             "/admin": ("admin.html", "text/html; charset=utf-8"),
@@ -292,6 +295,7 @@ def build_handler(agent: SupportAgent, secret: str, queue: HandoffQueue,
                 self.send_error(404)
 
         def do_DELETE(self) -> None:
+            self._route()
             if not self.path.startswith("/admin/documents/"):
                 self.send_error(404)
                 return
@@ -320,6 +324,20 @@ def build_handler(agent: SupportAgent, secret: str, queue: HandoffQueue,
                 self._json(403, {"error": "Admin access required"})
                 return False
             return True
+
+        def _read_body(self, maximum: int) -> bytes:
+            lengths = self.headers.get_all("Content-Length", [])
+            if self.headers.get("Transfer-Encoding") is not None or len(lengths) != 1:
+                raise ValueError("Exactly one Content-Length is required")
+            if not lengths[0].isascii() or not lengths[0].isdigit():
+                raise ValueError("Invalid Content-Length")
+            size = int(lengths[0])
+            if not 1 <= size <= maximum:
+                raise ValueError("Invalid request size")
+            body = self.rfile.read(size)
+            if len(body) != size:
+                raise ValueError("Request body is incomplete")
+            return body
 
         def _json(self, status: int, payload: dict) -> None:
             body = json.dumps(payload).encode()
@@ -390,8 +408,11 @@ def main() -> None:
     api.add_argument("--host", default="127.0.0.1")
     api.add_argument("--port", type=int, default=8000)
     tickets = sub.add_parser("handoffs", help="Manage local human support queue")
-    tickets.add_argument("action", choices=("list", "close"))
+    tickets.add_argument("action", choices=("list", "show", "assign", "close", "backup"))
     tickets.add_argument("ticket_id", nargs="?")
+    tickets.add_argument("--owner")
+    tickets.add_argument("--resolution")
+    tickets.add_argument("--destination", type=Path)
     evaluation = sub.add_parser("eval", help="Run labeled evaluation cases")
     evaluation.add_argument("--cases", type=Path, required=True)
     sub.add_parser("doctor", help="Check configuration and source readiness without printing secrets")
@@ -426,10 +447,21 @@ def main() -> None:
         queue = HandoffQueue(Path(os.getenv("HANDOFF_DB_PATH", "var/handoffs.db")))
         if args.action == "list":
             print(json.dumps(queue.list_open(), indent=2))
+        elif args.action == "backup":
+            if args.destination is None:
+                parser.error("backup requires --destination")
+            queue.backup(args.destination)
+            print("Backup created and integrity checked")
         elif not args.ticket_id:
-            parser.error("ticket_id required to close a handoff")
+            parser.error("ticket_id required")
+        elif args.action == "show":
+            print(json.dumps(queue.get(args.ticket_id), indent=2))
+        elif args.action == "assign":
+            if not args.owner:
+                parser.error("assign requires --owner")
+            print("assigned" if queue.assign(args.ticket_id, args.owner) else "not found or closed")
         else:
-            print("closed" if queue.close(args.ticket_id) else "not found")
+            print("closed" if queue.close(args.ticket_id, args.resolution) else "not found or closed")
     elif args.command == "eval":
         from .evaluate import evaluate
         raise SystemExit(evaluate(make_agent(), args.cases))

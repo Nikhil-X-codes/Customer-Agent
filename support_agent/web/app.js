@@ -159,6 +159,7 @@ async function sendQuestion(text) {
   question.value = '';
   let finished = false;
   let receivedText = false;
+  let reader;
   try {
     const headers = { 'Content-Type': 'application/json' };
     if (sessionToken) headers.Authorization = `Bearer ${sessionToken}`;
@@ -171,7 +172,7 @@ async function sendQuestion(text) {
       throw new Error(failure.error || 'The service is unavailable. Please try again.');
     }
     if (!response.body) throw new Error('Streaming is not available in this browser.');
-    const reader = response.body.getReader();
+    reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
     const onEvent = (event, data) => {
@@ -199,8 +200,16 @@ async function sendQuestion(text) {
   } catch (error) {
     reply.body.classList.remove('pending');
     reply.body.textContent = error.message || 'The service is unavailable. Please try again.';
-    reply.meta.replaceChildren();
+    // Keep a ticket reference already received: the server may have persisted it.
+    const incomplete = document.createElement('span');
+    incomplete.className = 'response-status';
+    incomplete.textContent = 'Response interrupted. Check any ticket reference above before resending.';
+    reply.meta.append(incomplete);
   } finally {
+    if (reader) {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
     busy = false;
     conversation.setAttribute('aria-busy', 'false');
     sendButton.disabled = false;
